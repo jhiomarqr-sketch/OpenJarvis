@@ -148,6 +148,32 @@ class VoiceSession:
         config = self._config if self._config is not None else load_config()
         return (getattr(config.speech, "language", "") or "").strip() or None
 
+    def _speech_config(self) -> Any:
+        from openjarvis.core.config import load_config
+
+        config = self._config if self._config is not None else load_config()
+        return getattr(config, "speech", None)
+
+    def get_stt_hotwords(self) -> Optional[str]:
+        """Return the configured ``speech.hotwords`` hint, or None."""
+        hotwords = getattr(self._speech_config(), "hotwords", "")
+        if isinstance(hotwords, (list, tuple)):
+            hotwords = ", ".join(str(word) for word in hotwords)
+        if not isinstance(hotwords, str):
+            return None
+        return hotwords.strip() or None
+
+    def get_pronunciations(self) -> dict[str, str]:
+        """Return the configured ``speech.pronunciations`` map (spoken only)."""
+        mapping = getattr(self._speech_config(), "pronunciations", None)
+        if not isinstance(mapping, dict):
+            return {}
+        return {
+            str(word).strip(): str(spoken)
+            for word, spoken in mapping.items()
+            if str(word).strip()
+        }
+
     def get_tts_backend(self) -> Any:
         """Return a cached healthy TTS backend, falling through once per key."""
         with self._tts_lock:
@@ -253,9 +279,14 @@ def record_voice(
 
     console.print("[dim]Transcribing…[/dim]")
     try:
-        result = backend.transcribe(
-            audio_bytes, format="wav", language=active_session.get_stt_language()
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "format": "wav",
+            "language": active_session.get_stt_language(),
+        }
+        hotwords = active_session.get_stt_hotwords()
+        if hotwords and getattr(backend, "supports_hotwords", False):
+            transcribe_kwargs["hotwords"] = hotwords
+        result = backend.transcribe(audio_bytes, **transcribe_kwargs)
         text = result.text.strip()
         if text:
             console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(text)}")
@@ -281,7 +312,10 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         console.print(f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]")
         return
 
-    chunks = _split_for_speech(_clean_for_speech(text))
+    spoken = _apply_pronunciations(
+        _clean_for_speech(text), active_session.get_pronunciations()
+    )
+    chunks = _split_for_speech(spoken)
     while (backend := active_session.get_tts_backend()) is not None:
         try:
             synth_kwargs = active_session.synth_kwargs_for(backend, console)
@@ -334,6 +368,23 @@ def _clean_for_speech(text: str) -> str:
             line += "."
         lines.append(line)
     return " ".join(lines)
+
+
+def _apply_pronunciations(text: str, pronunciations: dict[str, str]) -> str:
+    """Replace whole words with how they should sound, for the TTS engine only.
+
+    Matching is case-insensitive and longer entries win, so "Jhiomar" is not
+    clipped by a shorter "Jhio" entry.
+    """
+    if not pronunciations or not text:
+        return text
+    by_lower = {word.lower(): spoken for word, spoken in pronunciations.items()}
+    alternatives = sorted(by_lower, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<!\w)(" + "|".join(re.escape(word) for word in alternatives) + r")(?!\w)",
+        re.IGNORECASE,
+    )
+    return pattern.sub(lambda match: by_lower[match.group(0).lower()], text)
 
 
 def _split_for_speech(text: str) -> list[str]:

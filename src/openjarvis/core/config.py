@@ -1636,6 +1636,13 @@ class SpeechConfig:
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
+    # Vocabulary hint for speech-to-text, for names Whisper otherwise
+    # mishears (e.g. "Jhio, Jhiomar"). Used by backends that support hotwords.
+    hotwords: str = ""
+    # Spoken-only word replacements applied before text-to-speech, e.g.
+    # {"Jhiomar" = "Yiomar"} so the voice says a name the way it is really
+    # pronounced. Whole words, case-insensitive; on-screen text is unchanged.
+    pronunciations: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
