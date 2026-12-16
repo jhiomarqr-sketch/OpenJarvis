@@ -11,7 +11,12 @@ from dataclasses import dataclass
 
 import pytest
 
-from openjarvis.cli._voice_chat import VoiceSession, _split_for_speech, speak
+from openjarvis.cli._voice_chat import (
+    VoiceSession,
+    _clean_for_speech,
+    _split_for_speech,
+    speak,
+)
 from openjarvis.speech.tts import TTSResult
 
 
@@ -77,6 +82,67 @@ def test_split_keeps_text_without_sentence_breaks_whole():
     assert _split_for_speech("") == [""]
 
 
+def test_split_keeps_first_chunk_short_and_merges_later_sentences():
+    text = (
+        "Hola, Jhio. Ya revisé su agenda. Mañana tiene clase a las ocho. "
+        "Le recomiendo dormir temprano. Yo le aviso con tiempo."
+    )
+
+    chunks = _split_for_speech(text)
+
+    # The first chunk starts playback quickly; the rest is merged into one
+    # longer chunk so there are fewer pauses between synthesized pieces.
+    assert chunks == [
+        "Hola, Jhio. Ya revisé su agenda.",
+        "Mañana tiene clase a las ocho. Le recomiendo dormir temprano. "
+        "Yo le aviso con tiempo.",
+    ]
+
+
+def test_split_appends_short_tail_to_last_followup_chunk():
+    first = "This opening sentence is long enough."
+    middle = (
+        "This middle sentence is deliberately written to be longer than the "
+        "follow-up minimum on its own."
+    )
+    tail = "Short tail."
+
+    chunks = _split_for_speech(f"{first} {middle} {tail}")
+
+    assert chunks == [first, f"{middle} {tail}"]
+
+
+def test_clean_for_speech_strips_markdown_and_emoji():
+    text = (
+        "## Resumen\n"
+        "**Listo**, Jhio 😊\n"
+        "- Primer punto\n"
+        "1. Paso uno\n"
+        "> Cita importante\n"
+        "Vea [la guía](https://example.com) y use `jarvis chat`."
+    )
+
+    assert _clean_for_speech(text) == (
+        "Resumen. Listo, Jhio. Primer punto. Paso uno. Cita importante. "
+        "Vea la guía y use jarvis chat."
+    )
+
+
+def test_clean_for_speech_keeps_plain_text_and_inner_underscores():
+    assert _clean_for_speech("Hola. ¿Qué tal?") == "Hola. ¿Qué tal?"
+    assert _clean_for_speech("archivo_de_notas listo") == "archivo_de_notas listo."
+    assert _clean_for_speech("") == ""
+
+
+def test_speak_reads_cleaned_text(monkeypatch):
+    backend = _Backend()
+    _capture_playback(monkeypatch)
+
+    speak("**Hola**, Jhio 😊", _Console(), _session(monkeypatch, backend))
+
+    assert [text for text, _ in backend.spoken] == ["Hola, Jhio."]
+
+
 def test_speak_plays_every_chunk_in_order(monkeypatch):
     backend = _Backend()
     played = _capture_playback(monkeypatch)
@@ -88,7 +154,7 @@ def test_speak_plays_every_chunk_in_order(monkeypatch):
     speak(text, _Console(), _session(monkeypatch, backend))
 
     chunks = _split_for_speech(text)
-    assert len(chunks) == 3
+    assert len(chunks) == 2
     assert played == [chunk.encode() for chunk in chunks]
     assert all(
         kwargs == {"output_format": "wav", "speed": 0.9, "voice_id": "pm_alex"}
@@ -97,7 +163,11 @@ def test_speak_plays_every_chunk_in_order(monkeypatch):
 
 
 def test_speak_stops_without_fallback_when_a_later_chunk_fails(monkeypatch):
-    backend = _Backend(fail_on="A reunião foi adiada para amanhã.")
+    backend = _Backend(
+        fail_on=(
+            "A reunião foi adiada para amanhã. Deseja que eu avise os participantes?"
+        )
+    )
     played = _capture_playback(monkeypatch)
     console = _Console()
     session = _session(monkeypatch, backend)
@@ -148,10 +218,14 @@ def test_warm_up_never_calls_billed_tts_backends(monkeypatch):
     "failure", [RuntimeError("device failed"), KeyboardInterrupt()]
 )
 def test_playback_failure_cancels_remaining_synthesis(monkeypatch, failure):
+    # Follow-up chunks merge up to 80 characters, so each later sentence is
+    # long enough to stay its own chunk.
     text = (
         "The first sentence is ready for playback. "
-        "The second sentence is still being synthesized. "
-        "The third sentence should never be requested."
+        "The second sentence is still being synthesized in the background "
+        "while the first one is playing. "
+        "The third sentence should never be requested at all once the "
+        "playback device has failed for good."
     )
     chunks = _split_for_speech(text)
     second_started = threading.Event()
@@ -194,8 +268,10 @@ def test_playback_failure_cancels_remaining_synthesis(monkeypatch, failure):
 def test_prefetch_is_limited_to_one_pending_chunk(monkeypatch):
     text = (
         "The first sentence is ready for playback. "
-        "The second sentence can be prefetched now. "
-        "The third sentence must wait for the player."
+        "The second sentence can be prefetched right now in the background "
+        "while the first one is still playing. "
+        "The third sentence must wait for the player to consume the second "
+        "chunk before its synthesis is allowed to start."
     )
     chunks = _split_for_speech(text)
     second_ready = threading.Event()

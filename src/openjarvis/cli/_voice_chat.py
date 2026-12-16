@@ -6,6 +6,7 @@ import logging
 import queue
 import re
 import threading
+import unicodedata
 from typing import Any, Optional
 
 from rich.markup import escape
@@ -20,6 +21,17 @@ VOICE_EXIT = object()
 # add a pause for little gain).
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?…])\s+")
 _MIN_SPEECH_CHUNK_CHARS = 20
+# Later chunks are synthesized while the previous one plays, so they can be
+# longer without delaying playback. Longer chunks mean fewer audible seams
+# between separately synthesized pieces, which makes speech sound more fluid.
+_MIN_FOLLOWUP_CHUNK_CHARS = 80
+
+# Markdown and decoration that a TTS engine would read aloud or stumble on.
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_MD_CODE_FENCE = re.compile(r"```[^\n]*\n?")
+_MD_LINE_PREFIX = re.compile(r"^\s*(?:#{1,6}\s+|>\s*|[-*+•]\s+|\d+[.)]\s+)")
+_MD_EMPHASIS = re.compile(r"(\*{1,3}|_{2,3}|~~|`)")
+_SPOKEN_PUNCTUATION_END = tuple(".!?…:;,")
 
 # Only local backends are warmed up with a real synthesis: for API backends
 # it would be a billed request the user never asked for.
@@ -269,7 +281,7 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         console.print(f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]")
         return
 
-    chunks = _split_for_speech(text)
+    chunks = _split_for_speech(_clean_for_speech(text))
     while (backend := active_session.get_tts_backend()) is not None:
         try:
             synth_kwargs = active_session.synth_kwargs_for(backend, console)
@@ -295,17 +307,57 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
     )
 
 
+def _clean_for_speech(text: str) -> str:
+    """Turn a Markdown chat reply into plain text a TTS engine reads fluently.
+
+    Removes emphasis markers, code fences, heading/list/quote prefixes and
+    emoji, keeps link text, and ends each line with punctuation so lines become
+    natural sentence pauses instead of run-on speech.
+    """
+    text = _MD_LINK.sub(r"\1", text or "")
+    text = _MD_CODE_FENCE.sub("", text)
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = _MD_LINE_PREFIX.sub("", raw_line)
+        line = _MD_EMPHASIS.sub("", line)
+        line = "".join(
+            ch
+            for ch in line
+            if unicodedata.category(ch) not in ("So", "Cs", "Co")
+            and not 0xFE00 <= ord(ch) <= 0xFE0F  # emoji variation selectors
+            and ch != "‍"  # zero-width joiner inside emoji sequences
+        )
+        line = " ".join(line.split())
+        if not line:
+            continue
+        if not line.endswith(_SPOKEN_PUNCTUATION_END):
+            line += "."
+        lines.append(line)
+    return " ".join(lines)
+
+
 def _split_for_speech(text: str) -> list[str]:
-    """Split a reply into sentence-sized chunks for incremental playback."""
+    """Split a reply into chunks for incremental playback.
+
+    The first chunk stays short so speech starts quickly; later chunks are
+    synthesized during playback, so they are merged up to a longer minimum to
+    reduce the pauses between separately synthesized pieces.
+    """
     chunks: list[str] = []
     pending = ""
     for sentence in _SENTENCE_BREAK.split(text.strip()):
         pending = f"{pending} {sentence}".strip()
-        if len(pending) >= _MIN_SPEECH_CHUNK_CHARS:
+        minimum = _MIN_FOLLOWUP_CHUNK_CHARS if chunks else _MIN_SPEECH_CHUNK_CHARS
+        if len(pending) >= minimum:
             chunks.append(pending)
             pending = ""
     if pending:
-        chunks.append(pending)
+        if len(chunks) > 1 and len(pending) < _MIN_FOLLOWUP_CHUNK_CHARS:
+            # A short tail would be one more seam; append it to the last
+            # follow-up chunk (never to the first, which must stay short).
+            chunks[-1] = f"{chunks[-1]} {pending}"
+        else:
+            chunks.append(pending)
     return chunks or [text]
 
 
