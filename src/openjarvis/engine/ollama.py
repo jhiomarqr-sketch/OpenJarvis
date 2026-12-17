@@ -84,6 +84,28 @@ def _default_num_ctx() -> int:
         return 16384
 
 
+def _keep_alive() -> Any:
+    """How long Ollama keeps the model loaded after a request.
+
+    Set ``JARVIS_OLLAMA_KEEP_ALIVE`` to a duration ("30m", "2h") or a number
+    of seconds (negative = until unloaded explicitly). Unset leaves Ollama's
+    own default (5 minutes), after which the next request reloads the model.
+    """
+    value = os.environ.get("JARVIS_OLLAMA_KEEP_ALIVE", "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+def _apply_keep_alive(payload: Dict[str, Any]) -> None:
+    keep_alive = _keep_alive()
+    if keep_alive is not None:
+        payload["keep_alive"] = keep_alive
+
+
 def _ollama_request_options(
     *,
     temperature: float,
@@ -168,6 +190,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 kwargs=kwargs,
             ),
         }
+        _apply_keep_alive(payload)
         # Disable extended thinking by default (Qwen3.5 etc.).
         # When enabled, thinking tokens consume the entire budget and
         # the visible content comes back empty.
@@ -290,6 +313,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 kwargs=kwargs,
             ),
         }
+        _apply_keep_alive(payload)
         # Mirror generate()'s default: disable extended thinking unless the
         # caller opted in. Qwen3/etc. with thinking on can stall the visible
         # stream for 60+ seconds before any tokens reach the client, which
@@ -394,6 +418,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         elif kwargs["think"] is not None:
             payload["think"] = kwargs["think"]
 
+        _apply_keep_alive(payload)
         tools = kwargs.get("tools")
         if tools:
             payload["tools"] = tools

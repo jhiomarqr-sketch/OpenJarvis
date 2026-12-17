@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import random
 import re
 import threading
 import unicodedata
@@ -80,6 +81,10 @@ class VoiceSession:
         self._stt_lock = threading.RLock()
         self._tts_lock = threading.RLock()
         self._synthesis_lock = threading.Lock()
+        # Hands-free state: awake = listening for requests without the
+        # wake word; asleep = waiting for the wake word.
+        self.awake = False
+        self.sleep_announced = False
 
     def _synthesize(
         self,
@@ -109,9 +114,19 @@ class VoiceSession:
         the first voice turn. Failures are only logged here; the real call
         reports them to the user.
         """
-        threading.Thread(target=self._warm_up, name="voice-warmup", daemon=True).start()
+        # STT and TTS load in parallel: each is mostly library imports and
+        # model reads, and the TTS stack alone takes several seconds on CPU.
+        for target, name in (
+            (self._warm_up_stt, "voice-warmup-stt"),
+            (self._warm_up_tts, "voice-warmup-tts"),
+        ):
+            threading.Thread(target=target, name=name, daemon=True).start()
 
     def _warm_up(self) -> None:
+        self._warm_up_stt()
+        self._warm_up_tts()
+
+    def _warm_up_stt(self) -> None:
         with self._stt_lock:
             try:
                 ensure_model = getattr(self.get_stt_backend(), "_ensure_model", None)
@@ -119,6 +134,8 @@ class VoiceSession:
                     ensure_model()
             except Exception:
                 logger.debug("STT warm-up failed", exc_info=True)
+
+    def _warm_up_tts(self) -> None:
         with self._tts_lock:
             try:
                 backend = self.get_tts_backend()
@@ -162,6 +179,28 @@ class VoiceSession:
         if not isinstance(hotwords, str):
             return None
         return hotwords.strip() or None
+
+    def get_wake_words(self) -> list[str]:
+        """Return the configured ``speech.wake_words`` (empty = push-to-talk)."""
+        words = getattr(self._speech_config(), "wake_words", None) or []
+        if isinstance(words, str):
+            words = words.split(",")
+        return [str(word).strip() for word in words if str(word).strip()]
+
+    def get_wake_replies(self) -> list[str]:
+        """Return the configured ``speech.wake_replies``."""
+        replies = getattr(self._speech_config(), "wake_replies", None) or []
+        if isinstance(replies, str):
+            replies = [replies]
+        return [str(reply).strip() for reply in replies if str(reply).strip()]
+
+    def get_wake_followup_seconds(self) -> float:
+        """Seconds to keep listening for a request after waking or replying."""
+        value = getattr(self._speech_config(), "wake_followup_seconds", 8.0)
+        try:
+            return max(1.0, float(value))
+        except (TypeError, ValueError):
+            return 8.0
 
     def get_pronunciations(self) -> dict[str, str]:
         """Return the configured ``speech.pronunciations`` map (spoken only)."""
@@ -237,7 +276,13 @@ class VoiceSession:
 
 
 def read_voice_input(console: Any, session: VoiceSession) -> Optional[str] | object:
-    """Accept a typed command/message, or record after an empty submission."""
+    """Accept a typed command/message, or record after an empty submission.
+
+    With ``speech.wake_words`` configured, listens hands-free instead (see
+    :func:`listen_hands_free`).
+    """
+    if session.get_wake_words():
+        return listen_hands_free(console, session)
     try:
         typed = input("You> [type, or press Enter to speak] ")
     except (EOFError, KeyboardInterrupt):
@@ -279,15 +324,7 @@ def record_voice(
 
     console.print("[dim]Transcribing…[/dim]")
     try:
-        transcribe_kwargs: dict[str, Any] = {
-            "format": "wav",
-            "language": active_session.get_stt_language(),
-        }
-        hotwords = active_session.get_stt_hotwords()
-        if hotwords and getattr(backend, "supports_hotwords", False):
-            transcribe_kwargs["hotwords"] = hotwords
-        result = backend.transcribe(audio_bytes, **transcribe_kwargs)
-        text = result.text.strip()
+        text = _transcribe(backend, audio_bytes, active_session)
         if text:
             console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(text)}")
             return text
@@ -296,6 +333,131 @@ def record_voice(
     except Exception as exc:
         console.print(f"[red]Transcription error: {_terminal_safe_text(exc)}[/red]")
         return None
+
+
+def _transcribe(backend: Any, audio_bytes: bytes, session: VoiceSession) -> str:
+    """Transcribe with the session's language and vocabulary hints."""
+    transcribe_kwargs: dict[str, Any] = {
+        "format": "wav",
+        "language": session.get_stt_language(),
+    }
+    hotwords = session.get_stt_hotwords()
+    if hotwords and getattr(backend, "supports_hotwords", False):
+        transcribe_kwargs["hotwords"] = hotwords
+    result = backend.transcribe(audio_bytes, **transcribe_kwargs)
+    return result.text.strip()
+
+
+# What may surround the wake word without being a request of its own:
+# greetings and "are you there / awake / listening?" checks.
+_WAKE_ONLY = re.compile(
+    r"^(?:(?:hola|oye|hey|ey|buenas|buenos dias|buenas tardes|buenas noches"
+    r"|hello|hi)\s*)*"
+    r"(?:(?:estas|sigues|esta usted|sigue usted)\s+"
+    r"(?:ahi|aqui|despierta|conmigo|lista|escuchando|por ahi)"
+    r"|me (?:escuchas|oyes|escucha|oye)|despierta|despiertate"
+    r"|are you (?:there|awake|listening)|wake up)?\s*$"
+)
+
+
+def _normalize_speech(text: str) -> str:
+    """Lowercase, strip accents and punctuation for matching spoken text."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    plain = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(re.sub(r"[^\w]+", " ", plain).split())
+
+
+def wake_request(text: str, wake_words: list[str]) -> Optional[str]:
+    """Check a heard utterance for a wake word.
+
+    Returns None when no wake word was said, ``""`` when the utterance only
+    wakes the assistant ("Vivian, ¿estás ahí?"), or the whole utterance when it
+    also carries a request ("Vivian, ¿qué hora es?").
+    """
+    heard = _normalize_speech(text)
+    for word in sorted(
+        (_normalize_speech(w) for w in wake_words), key=len, reverse=True
+    ):
+        if not word:
+            continue
+        match = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", heard)
+        if match is None:
+            continue
+        rest = f"{heard[: match.start()]} {heard[match.end() :]}".strip()
+        return "" if _WAKE_ONLY.match(" ".join(rest.split())) else text.strip()
+    return None
+
+
+def listen_hands_free(console: Any, session: VoiceSession) -> Optional[str] | object:
+    """Hands-free input: wait for a wake word, then take requests by voice.
+
+    Asleep, every utterance is transcribed but only one containing a wake
+    word gets a response. Awake (after waking or after a reply), the next
+    utterance is a request; if nothing is said within
+    ``speech.wake_followup_seconds`` the assistant goes back to sleep.
+    Returns request text, None to loop again, or ``VOICE_EXIT`` (Ctrl-C).
+    """
+    from openjarvis.speech.voice_io import record_until_silence, wait_for_utterance
+
+    backend = session.get_stt_backend()
+    if backend is None:
+        console.print(
+            "[red]No speech-to-text backend available. "
+            "Install the voice dependencies with: "
+            "pip install 'OpenJarvis[speech]'.[/red]"
+        )
+        return VOICE_EXIT
+
+    wake_words = session.get_wake_words()
+    try:
+        if session.awake:
+            console.print(
+                "[dim cyan]Listening… (stay quiet to end the conversation)[/dim cyan]"
+            )
+            audio_bytes = record_until_silence(
+                startup_silence_seconds=session.get_wake_followup_seconds()
+            )
+        else:
+            if not session.sleep_announced:
+                console.print(
+                    f"[dim cyan]Waiting for “{_terminal_safe_text(wake_words[0])}”… "
+                    "(Ctrl+C to quit)[/dim cyan]"
+                )
+                session.sleep_announced = True
+            audio_bytes = wait_for_utterance()
+    except KeyboardInterrupt:
+        return VOICE_EXIT
+    except Exception as exc:
+        console.print(f"[red]Mic error: {_terminal_safe_text(exc)}[/red]")
+        return VOICE_EXIT
+
+    try:
+        text = _transcribe(backend, audio_bytes, session)
+    except Exception as exc:
+        console.print(f"[red]Transcription error: {_terminal_safe_text(exc)}[/red]")
+        return None
+
+    if session.awake:
+        if not text:
+            session.awake = False
+            session.sleep_announced = False
+            return None
+        console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(text)}")
+        return text
+
+    request = wake_request(text, wake_words)
+    if request is None:
+        # Not addressed to the assistant; never echoed or kept.
+        return None
+    session.awake = True
+    console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(text)}")
+    if request:
+        return request
+    replies = session.get_wake_replies() or ["I'm here."]
+    reply = random.choice(replies)
+    console.print(f"[bold magenta]{_terminal_safe_text(reply)}[/bold magenta]")
+    speak(reply, console, session)
+    return None
 
 
 def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:

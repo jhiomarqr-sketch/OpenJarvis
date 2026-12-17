@@ -66,6 +66,30 @@ def _load_mcp_tools(
     return new_tools, mcp_clients
 
 
+def _preload_model(engine: object, model: str, engine_kwargs: dict) -> None:
+    """Load a local model in the background while the user starts talking.
+
+    Otherwise the first reply pays for loading the weights (seconds, more
+    from a slow disk). A one-token request with the session's options loads
+    the same model instance later turns use. Failures are only logged: the
+    real request reports them.
+    """
+    import threading
+
+    def _load() -> None:
+        try:
+            engine.generate(  # type: ignore[attr-defined]
+                [Message(role=Role.USER, content="Hi")],
+                model=model,
+                max_tokens=1,
+                **engine_kwargs,
+            )
+        except Exception:
+            logger.debug("Model preload failed", exc_info=True)
+
+    threading.Thread(target=_load, name="model-preload", daemon=True).start()
+
+
 def _close_mcp_clients(clients: list) -> None:
     for client in clients:
         try:
@@ -160,6 +184,15 @@ def chat(
     config = load_config()
     bus = EventBus(record_history=False)
 
+    # Keep voice state outside the core chat path so picker/runtime changes can
+    # be layered independently. Loaded speech models live for this session.
+    voice_session = VoiceSession(config) if voice_mode else None
+    if voice_session is not None and sys.stdin.isatty():
+        # Speech models take seconds to load on CPU. Start now, so loading
+        # overlaps engine/agent setup and the user's first utterance instead
+        # of delaying the first turn.
+        voice_session.warm_up()
+
     import dataclasses as _dc
 
     effective_mf = (
@@ -230,6 +263,8 @@ def chat(
     else:
         runtime_opts = ChatRuntimeOptions()
     engine_kwargs = runtime_opts.to_engine_kwargs(engine_name=engine_name)
+    if engine_name == "ollama":
+        _preload_model(engine, model, engine_kwargs)
 
     # Interactive chat is a first-class tool execution path. Apply the same
     # configured engine guardrails, RBAC, rate limiting, and audit bus as ask,
@@ -346,21 +381,20 @@ def chat(
             _close_mcp_clients(mcp_clients)
             mcp_clients = []
 
-    # Keep voice state outside the core chat path so picker/runtime changes can
-    # be layered independently. Loaded speech models live for this session.
-    voice_session = VoiceSession(config) if voice_mode else None
-    if voice_session is not None and sys.stdin.isatty():
-        # Overlap model loading with the user's first utterance instead of
-        # paying for it inside the first turn.
-        voice_session.warm_up()
-
     # Print banner
-    voice_hint = (
-        "  [magenta]Voice mode ON[/magenta] — type normally, or press Enter "
-        "to speak; silence stops recording.\n"
-        if voice_mode
-        else ""
-    )
+    wake_words = voice_session.get_wake_words() if voice_session is not None else []
+    if wake_words:
+        voice_hint = (
+            f"  [magenta]Voice mode ON (hands-free)[/magenta] — say "
+            f"“{escape(wake_words[0])}” to start talking; Ctrl+C to quit.\n"
+        )
+    elif voice_mode:
+        voice_hint = (
+            "  [magenta]Voice mode ON[/magenta] — type normally, or press Enter "
+            "to speak; silence stops recording.\n"
+        )
+    else:
+        voice_hint = ""
     console.print(
         f"[green bold]OpenJarvis Chat[/green bold]\n"
         f"  Engine: [cyan]{_safe_rich_label(engine_name)}[/cyan]  "

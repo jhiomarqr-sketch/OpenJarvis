@@ -81,6 +81,64 @@ def record_until_silence(
     return _frames_to_wav(frames, sample_rate)
 
 
+def wait_for_utterance(
+    *,
+    sample_rate: int = _SAMPLE_RATE,
+    silence_threshold: int = _SILENCE_THRESHOLD,
+    silence_seconds: float = 1.0,
+    pre_roll_seconds: float = 0.5,
+    max_seconds: float = 8.0,
+) -> bytes:
+    """Wait indefinitely for speech, then record it until silence.
+
+    Used for hands-free listening (e.g. a wake word). Nothing is kept while
+    the room is quiet except a short pre-roll, so the first syllable is not
+    cut off when speech starts. Utterances are capped at ``max_seconds``.
+
+    Returns raw WAV bytes (16-bit mono).
+    Raises RuntimeError if sounddevice is not installed.
+    """
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise RuntimeError(
+            "sounddevice is required for voice input. "
+            "Install with: pip install sounddevice"
+        )
+    from collections import deque
+
+    chunks_per_second = sample_rate / _CHUNK
+    pre_roll: deque[bytes] = deque(
+        maxlen=max(1, int(pre_roll_seconds * chunks_per_second))
+    )
+    silence_chunks = max(1, int(silence_seconds * chunks_per_second))
+    max_chunks = max(1, int(max_seconds * chunks_per_second))
+
+    frames: list[bytes] = []
+    silence_count = 0
+    with sd.RawInputStream(
+        samplerate=sample_rate,
+        channels=_CHANNELS,
+        dtype="int16",
+        blocksize=_CHUNK,
+    ) as stream:
+        while True:
+            raw, _ = stream.read(_CHUNK)
+            data = bytes(raw)
+            loud = _rms(data) > silence_threshold
+            if not frames:
+                if not loud:
+                    pre_roll.append(data)
+                    continue
+                frames.extend(pre_roll)
+            frames.append(data)
+            silence_count = 0 if loud else silence_count + 1
+            if silence_count >= silence_chunks or len(frames) >= max_chunks:
+                break
+
+    return _frames_to_wav(frames, sample_rate)
+
+
 def _frames_to_wav(frames: list[bytes], sample_rate: int) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -147,4 +205,9 @@ def play_wav(audio: bytes, sample_rate: int = 24000) -> None:
     sd.wait()
 
 
-__all__ = ["play_audio_file", "play_wav", "record_until_silence"]
+__all__ = [
+    "play_audio_file",
+    "play_wav",
+    "record_until_silence",
+    "wait_for_utterance",
+]

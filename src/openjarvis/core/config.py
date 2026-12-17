@@ -1643,6 +1643,16 @@ class SpeechConfig:
     # {"Jhiomar" = "Yiomar"} so the voice says a name the way it is really
     # pronounced. Whole words, case-insensitive; on-screen text is unchanged.
     pronunciations: Dict[str, str] = field(default_factory=dict)
+    # Hands-free voice chat. When set, ``jarvis chat --voice`` waits for one
+    # of these words (e.g. ["Vivian"]) instead of an Enter key press. Add
+    # common mis-hearings of the name if speech-to-text produces them.
+    wake_words: List[str] = field(default_factory=list)
+    # Short replies spoken when woken without a request ("Vivian, are you
+    # there?"); one is picked at random.
+    wake_replies: List[str] = field(default_factory=list)
+    # After waking or replying, keep listening this long for the next
+    # request before going back to waiting for a wake word.
+    wake_followup_seconds: float = 8.0
 
 
 @dataclass(slots=True)
