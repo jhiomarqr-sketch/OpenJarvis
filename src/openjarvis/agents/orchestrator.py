@@ -123,6 +123,11 @@ class OrchestratorAgent(ToolUsingAgent):
         self._parallel_tools = parallel_tools
         self._before_tool_call = before_tool_call
 
+    @property
+    def supports_text_streaming(self) -> bool:
+        """Whether ``run(..., on_text=callback)`` streams the reply text."""
+        return self._mode != "structured"
+
     def run(
         self,
         input: str,
@@ -418,6 +423,9 @@ class OrchestratorAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
+        # Optional streaming sink: when set, reply text is handed over
+        # sentence by sentence while it is generated (e.g. for voice output).
+        on_text = kwargs.get("on_text")
         self._emit_turn_start(input)
 
         # Build initial messages
@@ -446,7 +454,10 @@ class OrchestratorAgent(ToolUsingAgent):
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
 
-            result = self._generate(messages, **gen_kwargs)
+            if on_text is not None:
+                result = self._generate_streaming(messages, on_text, **gen_kwargs)
+            else:
+                result = self._generate(messages, **gen_kwargs)
 
             # Accumulate token usage
             usage = result.get("usage", {})
@@ -458,7 +469,14 @@ class OrchestratorAgent(ToolUsingAgent):
 
             # No tool calls -> check continuation, then final answer
             if not raw_tool_calls:
+                streamed = content
                 content = self._check_continuation(result, messages)
+                if on_text is not None and content.startswith(streamed):
+                    # Continuations are generated without streaming; hand
+                    # their (already output-filtered) text over afterwards.
+                    extra = content[len(streamed) :]
+                    if extra.strip():
+                        on_text(extra)
                 content = self._strip_think_tags(content)
                 self._emit_turn_end(turns=turns, content_length=len(content))
                 return AgentResult(

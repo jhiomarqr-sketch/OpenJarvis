@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus, EventType
@@ -19,6 +19,77 @@ from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
 
 _ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu"})
+
+# A segment ends after sentence punctuation followed by whitespace, or at a
+# line break (Markdown list items and headings often lack a final period).
+_SEGMENT_END = re.compile(r"(?<=[.!?…:;])\s+|\n+")
+_MAX_ENGINE_WRAPPER_DEPTH = 8
+
+
+def find_output_filter(engine: Any) -> Optional[Callable[[str], str]]:
+    """Return the output-guardrail filter of ``engine`` or a wrapped engine.
+
+    Engine wrappers (guardrails, telemetry, ...) keep the wrapped engine in
+    ``_engine``; the guardrails layer may sit at any depth, so the chain is
+    walked until an engine exposing ``filter_output_text`` is found.
+    """
+    current = engine
+    for _ in range(_MAX_ENGINE_WRAPPER_DEPTH):
+        if current is None:
+            return None
+        # Looked up on the class so only engines that really define the
+        # filter count (a dynamic attribute, e.g. on a mock, does not).
+        if callable(getattr(type(current), "filter_output_text", None)):
+            return current.filter_output_text
+        current = getattr(current, "_engine", None)
+    return None
+
+
+class SentenceSegmenter:
+    """Split streamed text into finished sentences or lines.
+
+    ``feed`` returns the segments completed by the new text; ``flush`` returns
+    whatever is left once the stream ends.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> list[str]:
+        self._pending += text
+        pieces = _SEGMENT_END.split(self._pending)
+        # The last piece has no terminator yet; it may still grow.
+        self._pending = pieces.pop()
+        return [piece for piece in pieces if piece.strip()]
+
+    def flush(self) -> str:
+        rest, self._pending = self._pending, ""
+        return rest if rest.strip() else ""
+
+
+def _merge_tool_call_fragment(
+    calls: dict[int, dict[str, str]], fragment: dict[str, Any]
+) -> None:
+    """Merge an OpenAI-style streamed tool-call fragment into ``calls``.
+
+    Engines that stream complete calls (Ollama) send one fragment per call;
+    others split a call's arguments across fragments sharing an ``index``.
+    """
+    index = fragment.get("index", len(calls))
+    function = fragment.get("function") or {}
+    call = calls.setdefault(
+        index,
+        {"id": fragment.get("id") or f"call_{index}", "name": "", "arguments": ""},
+    )
+    if fragment.get("id"):
+        call["id"] = fragment["id"]
+    call["name"] += function.get("name") or ""
+    arguments = function.get("arguments")
+    if isinstance(arguments, dict):
+        import json
+
+        arguments = json.dumps(arguments)
+    call["arguments"] += arguments or ""
 
 
 @dataclass(slots=True)
@@ -315,6 +386,100 @@ class BaseAgent(ABC):
                 },
             )
 
+        return result
+
+    def _generate_streaming(
+        self,
+        messages: list[Message],
+        on_text: Callable[[str], None],
+        **extra_kwargs: Any,
+    ) -> dict:
+        """Like :meth:`_generate`, but stream the reply through ``on_text``.
+
+        The engine is consumed via ``stream_full()``. Text is handed to
+        ``on_text`` one finished sentence (or line) at a time while the model
+        is still generating, so a caller can start acting on it -- e.g. speak
+        it -- before the reply is complete. Each segment, and the final
+        content, first pass through the engine's output guardrails (see
+        :func:`find_output_filter`), so streaming never bypasses redaction or
+        blocking that ``generate()`` would apply.
+
+        Returns the same dict shape as :meth:`_generate`.
+        """
+        import asyncio
+
+        if self._bus and not getattr(self._engine, "_publishes_events", False):
+            engine_id = getattr(self._engine, "engine_id", "")
+            self._bus.publish(
+                EventType.INFERENCE_START,
+                {"model": self._model, "engine": engine_id},
+            )
+
+        gen_kwargs = {
+            key: value
+            for key, value in self._engine_options.items()
+            if key in _ALLOWED_ENGINE_OPTION_KEYS
+        }
+        gen_kwargs.update(extra_kwargs)
+        output_filter = find_output_filter(self._engine)
+        segmenter = SentenceSegmenter()
+        parts: list[str] = []
+        fragments: dict[int, dict[str, str]] = {}
+        state: dict[str, Any] = {"usage": {}, "finish_reason": "stop"}
+
+        def emit(segment: str) -> None:
+            if output_filter is not None:
+                segment = output_filter(segment)
+            if segment.strip():
+                on_text(segment)
+
+        async def consume() -> None:
+            async for chunk in self._engine.stream_full(
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                **gen_kwargs,
+            ):
+                if chunk.content:
+                    parts.append(chunk.content)
+                    for segment in segmenter.feed(chunk.content):
+                        emit(segment)
+                for fragment in chunk.tool_calls or []:
+                    _merge_tool_call_fragment(fragments, fragment)
+                if chunk.usage:
+                    state["usage"] = chunk.usage
+                if chunk.finish_reason:
+                    state["finish_reason"] = chunk.finish_reason
+
+        asyncio.run(consume())
+        rest = segmenter.flush()
+        if rest:
+            emit(rest)
+
+        content = "".join(parts)
+        if output_filter is not None and content:
+            content = output_filter(content)
+        result: dict[str, Any] = {
+            "content": content,
+            "usage": state["usage"],
+            "model": self._model,
+            "finish_reason": state["finish_reason"],
+        }
+        if fragments:
+            result["tool_calls"] = [fragments[i] for i in sorted(fragments)]
+
+        if self._bus and not getattr(self._engine, "_publishes_events", False):
+            self._bus.publish(
+                EventType.INFERENCE_END,
+                {
+                    "model": self._model,
+                    "usage": result["usage"],
+                    "content": content,
+                    "tool_calls": result.get("tool_calls", []),
+                    "finish_reason": result["finish_reason"],
+                },
+            )
         return result
 
     def _max_turns_result(

@@ -498,4 +498,184 @@ def _play_pipelined(
             producer.join(timeout=0.25)
 
 
-__all__ = ["VOICE_EXIT", "VoiceSession", "read_voice_input", "record_voice", "speak"]
+class StreamingSpeaker:
+    """Speak a reply while it is still being generated.
+
+    ``feed`` takes reply text as it arrives (finished sentences); it is
+    cleaned, pronunciation-fixed and grouped into chunks with the same size
+    rules as :func:`speak`. A synthesis thread turns chunks into audio while a
+    playback thread plays the previous one, so speech starts after the first
+    sentence instead of after the whole reply. ``finish`` waits until
+    everything has been spoken; call it before recording the next utterance
+    so the microphone does not pick up the reply.
+    """
+
+    _STOP = object()
+
+    def __init__(self, console: Any, session: VoiceSession) -> None:
+        self._console = console
+        self._session = session
+        self._pronunciations = session.get_pronunciations()
+        self._buffer = ""
+        self._chunks_sent = 0
+        self._text_q: queue.Queue[Any] = queue.Queue()
+        # At most one synthesized chunk waits for the player.
+        self._audio_q: queue.Queue[Any] = queue.Queue(maxsize=1)
+        # _stop aborts immediately (cancel, broken audio device); _failed only
+        # stops synthesizing more text after a synthesis error.
+        self._stop = threading.Event()
+        self._failed = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    def feed(self, text: str) -> None:
+        spoken = _apply_pronunciations(_clean_for_speech(text), self._pronunciations)
+        if not spoken or self._stop.is_set() or self._failed.is_set():
+            return
+        self._buffer = f"{self._buffer} {spoken}".strip()
+        minimum = (
+            _MIN_FOLLOWUP_CHUNK_CHARS if self._chunks_sent else _MIN_SPEECH_CHUNK_CHARS
+        )
+        if len(self._buffer) >= minimum:
+            self._send(self._buffer)
+            self._buffer = ""
+
+    def finish(self) -> None:
+        """Speak any buffered text and block until playback is done."""
+        if self._buffer:
+            self._send(self._buffer)
+            self._buffer = ""
+        if not self._threads:
+            return
+        self._text_q.put(self._STOP)
+        try:
+            for thread in self._threads:
+                while thread.is_alive():
+                    thread.join(timeout=0.1)
+        except KeyboardInterrupt:
+            self.cancel()
+            raise
+
+    def cancel(self) -> None:
+        """Stop speaking as soon as possible (e.g. on Ctrl-C or an error)."""
+        self._stop.set()
+        self._text_q.put(self._STOP)
+        for thread in self._threads:
+            thread.join(timeout=0.25)
+
+    def _send(self, chunk: str) -> None:
+        if not self._threads:
+            self._start()
+        self._chunks_sent += 1
+        self._text_q.put(chunk)
+
+    def _start(self) -> None:
+        self._threads = [
+            threading.Thread(
+                target=self._synthesize_loop, name="voice-tts", daemon=True
+            ),
+            threading.Thread(target=self._play_loop, name="voice-play", daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def _report(self, message: str, exc: BaseException) -> None:
+        self._console.print(
+            f"[dim yellow]{message}: {_terminal_safe_text(exc)}[/dim yellow]"
+        )
+
+    def _first_synthesis(self, chunk: str) -> tuple[Any, dict[str, Any], Any]:
+        """Synthesize the first chunk, falling back across TTS backends."""
+        try:
+            self._session.get_voice_preferences()
+        except Exception as exc:
+            self._report("Invalid speech config", exc)
+            return None, {}, None
+        while (backend := self._session.get_tts_backend()) is not None:
+            try:
+                synth_kwargs = self._session.synth_kwargs_for(backend, self._console)
+                result = self._session._synthesize(
+                    backend, chunk, synth_kwargs, cancel_event=self._stop
+                )
+                return backend, synth_kwargs, result
+            except Exception as exc:
+                if self._stop.is_set():
+                    return None, {}, None
+                self._report(
+                    f"Voice backend {getattr(backend, 'backend_id', '?')!r} failed",
+                    exc,
+                )
+                self._session.discard_tts_backend()
+        self._console.print(
+            "[dim yellow]No TTS backend available — install kokoro: "
+            "pip install kokoro[/dim yellow]"
+        )
+        return None, {}, None
+
+    def _put_audio(self, item: Any) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._audio_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _synthesize_loop(self) -> None:
+        backend: Any = None
+        synth_kwargs: dict[str, Any] = {}
+        try:
+            while not self._stop.is_set():
+                chunk = self._text_q.get()
+                if chunk is self._STOP:
+                    return
+                if backend is None:
+                    backend, synth_kwargs, result = self._first_synthesis(chunk)
+                    if backend is None:
+                        self._failed.set()
+                        return
+                else:
+                    try:
+                        result = self._session._synthesize(
+                            backend, chunk, synth_kwargs, cancel_event=self._stop
+                        )
+                    except Exception as exc:
+                        # Audio already synthesized still plays; nothing
+                        # after the failed chunk is synthesized.
+                        if not self._stop.is_set():
+                            self._report("Voice playback stopped", exc)
+                        self._failed.set()
+                        return
+                if not self._put_audio(result):
+                    return
+        finally:
+            self._put_audio(self._STOP)
+
+    def _play_loop(self) -> None:
+        from openjarvis.speech.voice_io import play_wav
+
+        while True:
+            try:
+                result = self._audio_q.get(timeout=0.05)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            if result is self._STOP or self._stop.is_set():
+                return
+            try:
+                if result.audio:
+                    play_wav(result.audio, sample_rate=result.sample_rate)
+            except Exception as exc:
+                self._report("Voice playback failed", exc)
+                self._stop.set()
+                return
+
+
+__all__ = [
+    "VOICE_EXIT",
+    "StreamingSpeaker",
+    "VoiceSession",
+    "read_voice_input",
+    "record_voice",
+    "speak",
+]

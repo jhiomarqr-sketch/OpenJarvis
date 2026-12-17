@@ -162,6 +162,21 @@ class GuardrailsEngine(InferenceEngine):
             f"{len(result.findings)} finding(s) detected"
         )
 
+    def filter_output_text(self, text: str) -> str:
+        """Apply the output policy that ``generate()`` applies to a reply.
+
+        Streaming callers that act on generated text before the stream ends
+        (for example speaking it aloud) run each finished segment through this
+        first, so streamed output gets the same WARN / REDACT / BLOCK handling
+        as a non-streamed reply instead of only a post-hoc alert.
+        """
+        if not self._scan_output or not text:
+            return text
+        result = self._scan_text(text)
+        if result.clean:
+            return text
+        return self._handle_findings(text, result, "output")
+
     def _prepare_messages(self, messages: Sequence[Message]) -> Sequence[Message]:
         """Apply input policy without mutating the caller's messages."""
         # Scan input messages

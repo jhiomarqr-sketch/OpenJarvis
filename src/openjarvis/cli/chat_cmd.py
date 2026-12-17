@@ -13,7 +13,13 @@ from rich.markup import escape
 
 from openjarvis.cli._runtime_panel import runtime_cli_options
 from openjarvis.cli._tool_names import resolve_tool_names
-from openjarvis.cli._voice_chat import VOICE_EXIT, VoiceSession, read_voice_input, speak
+from openjarvis.cli._voice_chat import (
+    VOICE_EXIT,
+    StreamingSpeaker,
+    VoiceSession,
+    read_voice_input,
+    speak,
+)
 from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus
 from openjarvis.core.types import Message, Role
@@ -521,6 +527,17 @@ def chat(
             except Exception:
                 logger.debug("Failed to inject memory context", exc_info=True)
 
+        # In voice mode, agents that can stream start speaking after the first
+        # sentence instead of waiting for the whole reply.
+        speaker = None
+        if (
+            voice_mode
+            and agent is not None
+            and getattr(agent, "supports_text_streaming", False)
+        ):
+            assert voice_session is not None
+            speaker = StreamingSpeaker(console, voice_session)
+
         # Generate response even when optional memory context is unavailable.
         try:
             if agent is not None:
@@ -532,7 +549,12 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
-                response = agent.run(user_input, context=agent_context)
+                if speaker is not None:
+                    response = agent.run(
+                        user_input, context=agent_context, on_text=speaker.feed
+                    )
+                else:
+                    response = agent.run(user_input, context=agent_context)
                 content = (
                     response.content if hasattr(response, "content") else str(response)
                 )
@@ -552,19 +574,28 @@ def chat(
             console.print()
             console.print(Markdown(content))
             console.print()
-            if voice_mode:
-                assert voice_session is not None
-                speak(content, console, voice_session)
 
+            # Published before speech finishes so background work (automatic
+            # memory extraction) overlaps playback instead of delaying the
+            # next turn.
             publish_completed_exchange(
                 bus,
                 user_input,
                 content,
                 source="cli.chat",
             )
+            if speaker is not None:
+                speaker.finish()
+            elif voice_mode:
+                assert voice_session is not None
+                speak(content, console, voice_session)
         except KeyboardInterrupt:
+            if speaker is not None:
+                speaker.cancel()
             console.print("\n[dim]Generation interrupted.[/dim]")
         except Exception as exc:
+            if speaker is not None:
+                speaker.cancel()
             console.print(f"\n[red]Error: {exc}[/red]\n")
 
 
